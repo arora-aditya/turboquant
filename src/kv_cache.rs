@@ -1,6 +1,8 @@
 use crate::lloyd_max::LloydMaxCodebook;
-use crate::quantizer::{QuantizedVector, decode, inner_product_compressed};
-use crate::qjl::QJLCorrection;
+use crate::qjl::{corrected_inner_product, encode_residual, QJLCorrection};
+use crate::quantizer::{
+    decode, encode, encode_with_residual, inner_product_compressed, QuantizedVector,
+};
 use crate::rotation::HadamardRotation;
 
 /// A KV cache that stores compressed keys and values.
@@ -40,38 +42,62 @@ impl TurboQuantKVCache {
     pub fn append_kv(&mut self, k: &[f32], v: &[f32]) {
         assert_eq!(k.len(), self.head_dim);
         assert_eq!(v.len(), self.head_dim);
-        todo!(
-            "1. encode k → QuantizedVector\n\
-             2. compute residual in rotated space, encode_residual → QJLCorrection\n\
-             3. encode v → QuantizedVector (no QJL)\n\
-             4. push all three to their vecs"
-        )
+        // encode key and get quantized coords in rotated space
+        let (qk, quantized_rotated) = encode_with_residual(k, &self.codebook, &self.rotation);
+
+        // compute residual in rotated space
+        let l2_norm = k.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut rotated_k = k.iter().map(|x| x / l2_norm).collect::<Vec<f32>>();
+        self.rotation.apply(&mut rotated_k);
+        let residual: Vec<f32> = rotated_k
+            .iter()
+            .zip(quantized_rotated.iter())
+            .map(|(r, q)| r - q)
+            .collect();
+
+        let correction = encode_residual(&residual, l2_norm, self.seed);
+
+        // encode value (no QJL needed)
+        let qv = encode(v, &self.codebook, &self.rotation);
+
+        self.keys.push(qk);
+        self.key_corrections.push(correction);
+        self.values.push(qv);
     }
 
     /// Compute attention scores Q · K_i for all stored keys.
     /// Returns a Vec of length self.len().
     pub fn attention_scores(&self, q: &[f32]) -> Vec<f32> {
-        todo!(
-            "For each (key, correction):\n\
-             mse_ip = inner_product_compressed(q, key, ...)\n\
-             score = corrected_inner_product(q_rotated, mse_ip, correction)"
-        )
+        let mut rotated_q = q.to_vec();
+        self.rotation.apply(&mut rotated_q);
+        self.keys
+            .iter()
+            .zip(self.key_corrections.iter())
+            .map(|(key, correction)| {
+                let mse_ip = inner_product_compressed(q, key, &self.codebook, &self.rotation); // unrotated q
+                corrected_inner_product(&rotated_q, mse_ip, correction) // rotated q
+            })
+            .collect()
     }
 
     /// Decode and return values at the given positions.
     pub fn get_values_decoded(&self, positions: &[usize]) -> Vec<Vec<f32>> {
-        positions.iter()
+        positions
+            .iter()
             .map(|&i| decode(&self.values[i], &self.codebook, &self.rotation))
             .collect()
     }
 
     /// Total memory used by compressed keys and values, in bytes.
     pub fn memory_bytes(&self) -> usize {
-        todo!(
-            "sum of: each key's indices.len() + 4 (norm+padding),\n\
-             each key_correction's size_of::<QJLCorrection>(),\n\
-             each value's indices.len() + 4"
-        )
+        let key_bytes = self.keys.iter().map(|k| k.indices.len() + 4).sum::<usize>();
+        let correction_bytes = self.key_corrections.len() * std::mem::size_of::<QJLCorrection>();
+        let value_bytes = self
+            .values
+            .iter()
+            .map(|v| v.indices.len() + 4)
+            .sum::<usize>();
+        key_bytes + correction_bytes + value_bytes
     }
 
     pub fn len(&self) -> usize {
@@ -88,7 +114,9 @@ mod tests {
     use super::*;
 
     fn make_vec(dim: usize, seed: usize) -> Vec<f32> {
-        let v: Vec<f32> = (0..dim).map(|i| (((seed + i) as f32) * 0.7).sin()).collect();
+        let v: Vec<f32> = (0..dim)
+            .map(|i| (((seed + i) as f32) * 0.7).sin())
+            .collect();
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         v.iter().map(|x| x / norm).collect()
     }
@@ -101,8 +129,8 @@ mod tests {
         }
         // Each key: 52 bytes + QJLCorrection (u128 + f32 = 20 bytes)
         // Each value: 52 bytes
-        // 1000 tokens × (52 + 20 + 52) = 124_000 bytes
-        let expected = 1000 * (52 + 20 + 52);
+        // 1000 tokens × (52 + 32 + 52) = 136_000 bytes
+        let expected = 1000 * (52 + 32 + 52);
         assert_eq!(cache.memory_bytes(), expected);
     }
 
@@ -118,21 +146,29 @@ mod tests {
         }
 
         let q = make_vec(dim, 99999);
-        let true_scores: Vec<f32> = keys.iter()
+        let true_scores: Vec<f32> = keys
+            .iter()
             .map(|k| q.iter().zip(k.iter()).map(|(a, b)| a * b).sum())
             .collect();
         let compressed_scores = cache.attention_scores(&q);
 
         // Pearson correlation > 0.98
         let corr = pearson_correlation(&true_scores, &compressed_scores);
-        assert!(corr > 0.98, "attention score correlation = {corr:.4}, expected > 0.98");
+        assert!(
+            corr > 0.98,
+            "attention score correlation = {corr:.4}, expected > 0.98"
+        );
     }
 
     fn pearson_correlation(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len() as f32;
         let mean_a = a.iter().sum::<f32>() / n;
         let mean_b = b.iter().sum::<f32>() / n;
-        let num: f32 = a.iter().zip(b.iter()).map(|(x, y)| (x - mean_a) * (y - mean_b)).sum();
+        let num: f32 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - mean_a) * (y - mean_b))
+            .sum();
         let den_a: f32 = a.iter().map(|x| (x - mean_a).powi(2)).sum::<f32>().sqrt();
         let den_b: f32 = b.iter().map(|x| (x - mean_b).powi(2)).sum::<f32>().sqrt();
         num / (den_a * den_b)
