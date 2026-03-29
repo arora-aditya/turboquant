@@ -8,8 +8,8 @@
 /// Lloyd-Max finds the 2^bits centroids that minimize expected MSE under this PDF.
 pub struct LloydMaxCodebook {
     pub bits: u8,
-    pub centroids: Vec<f32>,   // 2^bits values, sorted ascending
-    pub boundaries: Vec<f32>,  // 2^bits + 1 boundary points
+    pub centroids: Vec<f32>,  // 2^bits values, sorted ascending
+    pub boundaries: Vec<f32>, // 2^bits + 1 boundary points
 }
 
 impl LloydMaxCodebook {
@@ -17,18 +17,46 @@ impl LloydMaxCodebook {
     /// `dim` is the head dimension (128 for Qwen2.5-7B).
     pub fn solve(bits: u8, dim: usize, iters: usize) -> Self {
         let k = 1usize << bits;
-        todo!(
-            "1. Initialize k centroids uniformly in [-1, 1]\n\
-             2. Loop until convergence:\n\
-             a. boundaries[i] = midpoint between centroids[i-1] and centroids[i]\n\
-             b. centroids[i] = conditional mean of f(x) over [boundaries[i], boundaries[i+1]]\n\
-             3. Use beta_pdf(x, dim) for numerical integration"
-        )
+        let mut centroids: Vec<f32> = (0..k)
+            .map(|i| -1.0 + (2.0 * (i as f32 + 0.5)) / k as f32)
+            .collect();
+        let mut boundaries = vec![0.0; k + 1];
+        for _ in 0..iters {
+            // a. boundaries[i] = midpoint between centroids[i-1] and centroids[i]
+            boundaries[0] = -1.0;
+            boundaries[k] = 1.0;
+            for i in 1..k {
+                boundaries[i] = (centroids[i - 1] + centroids[i]) / 2.0;
+            }
+            // b. centroids[i] = conditional mean of f(x) over [boundaries[i], boundaries[i+1]]
+            let old = centroids.clone();
+            for i in 0..k {
+                centroids[i] = conditional_mean(boundaries[i], boundaries[i + 1], dim);
+            }
+            // c. check for convergence
+            let max_change = old
+                .iter()
+                .zip(centroids.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if max_change < 1e-6 {
+                break;
+            }
+        }
+        LloydMaxCodebook {
+            bits,
+            centroids,
+            boundaries,
+        }
     }
 
     /// Return the centroid index (0..2^bits) for scalar value x.
     pub fn quantize_scalar(&self, x: f32) -> u8 {
-        todo!("binary search self.boundaries to find which bin x falls in")
+        let idx = self
+            .boundaries
+            .partition_point(|&b| b <= x)
+            .saturating_sub(1);
+        (idx.min(self.centroids.len() - 1)) as u8
     }
 
     /// Return the centroid value for index idx.
@@ -38,7 +66,19 @@ impl LloydMaxCodebook {
 
     /// Expected MSE under the Beta distribution.
     pub fn mse(&self, dim: usize) -> f64 {
-        todo!("numerically integrate (x - centroid(x))^2 * beta_pdf(x, dim) over [-1, 1]")
+        let steps = 10000;
+        let dx = 2.0 / steps as f64;
+        let mut total_error = 0.0f64;
+        let mut total_weight = 0.0f64;
+        for i in 0..steps {
+            let x = -1.0 + (i as f64 + 0.5) * dx;
+            let fx = beta_pdf(x, dim);
+            let idx = self.quantize_scalar(x as f32) as usize;
+            let c = self.centroids[idx] as f64;
+            total_error += (x - c).powi(2) * fx * dx;
+            total_weight += fx * dx;
+        }
+        (total_error / total_weight) * dim as f64
     }
 }
 
@@ -47,7 +87,29 @@ impl LloydMaxCodebook {
 pub fn beta_pdf(x: f64, dim: usize) -> f64 {
     let exponent = (dim as f64 - 3.0) / 2.0;
     let val = 1.0 - x * x;
-    if val <= 0.0 { 0.0 } else { val.powf(exponent) }
+    if val <= 0.0 {
+        0.0
+    } else {
+        val.powf(exponent)
+    }
+}
+
+fn conditional_mean(a: f32, b: f32, dim: usize) -> f32 {
+    let steps = 1000;
+    let dx = (b - a) / steps as f32;
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for i in 0..steps {
+        let x = a as f64 + (i as f64 + 0.5) * dx as f64;
+        let fx = beta_pdf(x, dim);
+        num += x * fx * dx as f64;
+        den += fx * dx as f64;
+    }
+    if den < 1e-30 {
+        0.0
+    } else {
+        (num / den) as f32
+    }
 }
 
 #[cfg(test)]
@@ -72,7 +134,10 @@ mod tests {
         for i in 0..k / 2 {
             let a = codebook.centroids[i];
             let b = codebook.centroids[k - 1 - i];
-            assert!((a + b).abs() < 1e-5, "centroids not symmetric: {a} + {b} != 0");
+            assert!(
+                (a + b).abs() < 1e-5,
+                "centroids not symmetric: {a} + {b} != 0"
+            );
         }
     }
 }
