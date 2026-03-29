@@ -1,0 +1,116 @@
+use half::f16;
+use crate::lloyd_max::LloydMaxCodebook;
+use crate::rotation::HadamardRotation;
+
+/// A compressed KV vector.
+///
+/// Memory layout for dim=128, bits=3:
+///   - norm:    2 bytes (f16)
+///   - padding: 2 bytes (to align indices to 4 bytes)
+///   - indices: 48 bytes (128 indices × 3 bits = 384 bits, packed)
+///   Total: 52 bytes vs 256 bytes in f16 → 4.9× compression
+pub struct QuantizedVector {
+    pub norm: f16,
+    pub indices: Vec<u8>, // packed bit indices
+}
+
+/// Encode a KV vector:
+///   1. Store L2 norm
+///   2. Normalize to unit sphere
+///   3. Apply rotation
+///   4. Quantize each coordinate → index
+///   5. Pack indices into bytes (3 bits each)
+pub fn encode(
+    v: &[f32],
+    codebook: &LloydMaxCodebook,
+    rotation: &HadamardRotation,
+) -> QuantizedVector {
+    todo!(
+        "1. l2_norm = sqrt(sum(v[i]^2))\n\
+         2. normalized = v / l2_norm\n\
+         3. rotation.apply(&mut normalized)\n\
+         4. indices = normalized.map(|x| codebook.quantize_scalar(x))\n\
+         5. pack_bits(indices, codebook.bits)"
+    )
+}
+
+/// Decode a compressed vector back to f32.
+pub fn decode(
+    qv: &QuantizedVector,
+    codebook: &LloydMaxCodebook,
+    rotation: &HadamardRotation,
+) -> Vec<f32> {
+    todo!(
+        "1. unpack_bits(qv.indices, codebook.bits) → indices\n\
+         2. indices.map(|i| codebook.dequantize_scalar(i)) → coords\n\
+         3. rotation.apply_inverse(&mut coords)\n\
+         4. coords * f32::from(qv.norm)"
+    )
+}
+
+/// Compute Q · K without fully materializing K as f32.
+/// Keeps Q in f32, decodes K's centroids inline.
+pub fn inner_product_compressed(
+    q: &[f32],
+    k: &QuantizedVector,
+    codebook: &LloydMaxCodebook,
+    rotation: &HadamardRotation,
+) -> f32 {
+    // For now: decode K then dot product.
+    // Later optimization: fuse decode + dot in one pass.
+    let k_decoded = decode(k, codebook, rotation);
+    q.iter().zip(k_decoded.iter()).map(|(a, b)| a * b).sum()
+}
+
+/// Pack `indices` (values 0..2^bits) into a byte vec using `bits` bits per index.
+pub fn pack_bits(indices: &[u8], bits: u8) -> Vec<u8> {
+    todo!("pack indices into bytes, little-endian bit order, {bits} bits per index")
+}
+
+/// Unpack a byte vec back into indices of `bits` bits each.
+pub fn unpack_bits(packed: &[u8], bits: u8, count: usize) -> Vec<u8> {
+    todo!("unpack {count} indices of {bits} bits each from packed bytes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lloyd_max::LloydMaxCodebook;
+    use crate::rotation::HadamardRotation;
+
+    fn random_unit_vec(dim: usize) -> Vec<f32> {
+        // Deterministic "random" vector for testing.
+        let v: Vec<f32> = (0..dim).map(|i| ((i as f32 + 1.0) * 0.7).sin()).collect();
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / norm).collect()
+    }
+
+    #[test]
+    fn encoded_size_is_52_bytes() {
+        let dim = 128;
+        let codebook = LloydMaxCodebook::solve(3, dim, 500);
+        let rotation = HadamardRotation::new(dim, 42);
+        let v = random_unit_vec(dim);
+        let qv = encode(&v, &codebook, &rotation);
+        // 2 bytes norm + 2 bytes padding + 48 bytes packed = 52
+        let size = 2 + 2 + qv.indices.len();
+        assert_eq!(size, 52, "expected 52 bytes, got {size}");
+    }
+
+    #[test]
+    fn roundtrip_mse_matches_codebook() {
+        let dim = 128;
+        let codebook = LloydMaxCodebook::solve(3, dim, 500);
+        let rotation = HadamardRotation::new(dim, 42);
+        let v = random_unit_vec(dim);
+        let qv = encode(&v, &codebook, &rotation);
+        let decoded = decode(&qv, &codebook, &rotation);
+
+        let mse: f32 = v.iter().zip(decoded.iter())
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>() / dim as f32;
+
+        // Should be close to the codebook's theoretical MSE (~0.034).
+        assert!(mse < 0.05, "roundtrip MSE = {mse:.4}, expected < 0.05");
+    }
+}
