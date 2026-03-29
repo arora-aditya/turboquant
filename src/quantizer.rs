@@ -25,20 +25,40 @@ pub fn encode(
     codebook: &LloydMaxCodebook,
     rotation: &HadamardRotation,
 ) -> QuantizedVector {
-    let l2_norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let mut normalized = v.iter().map(|x| x / l2_norm).collect::<Vec<f32>>();
+    let (qv, _) = encode_with_residual(v, codebook, rotation);
+    qv
+}
 
-    rotation.apply(&mut normalized);
-    let indices = normalized
+/// Like encode, but also returns the quantized coords in rotated space.
+/// The residual = rotated_original - quantized_rotated (computed by caller).
+pub fn encode_with_residual(
+    v: &[f32],
+    codebook: &LloydMaxCodebook,
+    rotation: &HadamardRotation,
+) -> (QuantizedVector, Vec<f32>) {
+    let l2_norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let mut rotated = v.iter().map(|x| x / l2_norm).collect::<Vec<f32>>();
+
+    rotation.apply(&mut rotated);
+
+    let indices = rotated
         .iter()
         .map(|x| codebook.quantize_scalar(*x))
         .collect::<Vec<u8>>();
-    let packed = pack_bits(&indices, codebook.bits);
 
-    QuantizedVector {
+    // quantized_rotated: centroid value for each coordinate, still in rotated space
+    let quantized_rotated: Vec<f32> = indices
+        .iter()
+        .map(|&i| codebook.dequantize_scalar(i))
+        .collect();
+
+    let packed = pack_bits(&indices, codebook.bits);
+    let qv = QuantizedVector {
         norm: f16::from_f32(l2_norm),
         indices: packed,
-    }
+    };
+
+    (qv, quantized_rotated)
 }
 
 /// Decode a compressed vector back to f32.

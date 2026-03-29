@@ -7,9 +7,11 @@
 ///
 /// Note: QJL only applies to Keys (not Values). Values are weighted-summed
 /// using already-computed attention weights, so MSE quantization is fine.
+use crate::rotation::splitmix64;
+
 pub struct QJLCorrection {
-    pub sign_bits: u128,  // 1 bit per dimension; fits in u128 for dim ≤ 128
-    pub scale: f32,       // = sqrt(π/2) · norm / sqrt(d)
+    pub sign_bits: u128, // 1 bit per dimension; fits in u128 for dim ≤ 128
+    pub scale: f32,      // = sqrt(π/2) · norm / sqrt(d)
 }
 
 /// Encode the residual (computed in rotated space) into a 1-bit correction.
@@ -17,36 +19,60 @@ pub struct QJLCorrection {
 /// `residual` = rotated_original - quantized_rotated  (NOT in original space)
 /// `seed` should be the rotation seed + some offset to get an independent random vector
 pub fn encode_residual(residual: &[f32], norm: f32, seed: u64) -> QJLCorrection {
-    assert!(residual.len() <= 128, "QJLCorrection uses u128, max dim=128");
-    todo!(
-        "1. Generate random ±1 vector r from seed (use splitmix64 same as rotation)\n\
-         2. For each i: sign_bits bit i = sign(residual[i] * r[i])\n\
-         3. scale = sqrt(π/2) * norm / sqrt(dim)"
-    )
+    assert!(
+        residual.len() <= 128,
+        "QJLCorrection uses u128, max dim=128"
+    );
+    let mut state = seed.wrapping_add(0x1234567890abcdef); // offset so it's independent from sign mask
+    let mut sign_bits: u128 = 0;
+    let dim = residual.len();
+    let words_needed = (dim + 63) / 64;
+    let random_words: Vec<u64> = (0..words_needed).map(|_| splitmix64(&mut state)).collect();
+    for i in 0..dim {
+        let word = i / 64;
+        let bit_pos = i % 64;
+        let r: f32 = if (random_words[word] >> bit_pos) & 1 == 1 {
+            1.0
+        } else {
+            -1.0
+        };
+        let product = residual[i] * r;
+        let bit = if product >= 0.0 { 1u128 } else { 0u128 };
+
+        // Step 3: store in sign_bits
+        sign_bits |= bit << i;
+    }
+    let scale = (std::f32::consts::PI / 2.0).sqrt() * norm / (dim as f32).sqrt();
+
+    QJLCorrection { sign_bits, scale }
 }
 
 /// Add the QJL correction term to a raw MSE inner product estimate.
 ///
 /// `q_rotated` = Q vector after applying the same rotation as K used.
 /// `k_mse_ip`  = raw inner product Q · K_mse_decoded (from quantizer).
-pub fn corrected_inner_product(
-    q_rotated: &[f32],
-    k_mse_ip: f32,
-    k_qjl: &QJLCorrection,
-) -> f32 {
-    todo!(
-        "1. For each i: contribution = q_rotated[i] * (sign_bit_i as ±1)\n\
-         2. correction = k_qjl.scale * sum(contributions)\n\
-         3. return k_mse_ip + correction"
-    )
+pub fn corrected_inner_product(q_rotated: &[f32], k_mse_ip: f32, k_qjl: &QJLCorrection) -> f32 {
+    // For each i: contribution = q_rotated[i] * (sign_bit_i as ±1)
+    let correction: f32 = q_rotated
+        .iter()
+        .enumerate()
+        .map(|(i, &q)| {
+            let bit = (k_qjl.sign_bits >> i) & 1;
+            let sign = if bit == 1 { 1.0f32 } else { -1.0f32 };
+            q * sign
+        })
+        .sum::<f32>()
+        * k_qjl.scale;
+
+    k_mse_ip + correction
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rotation::HadamardRotation;
     use crate::lloyd_max::LloydMaxCodebook;
-    use crate::quantizer::{encode, decode};
+    use crate::quantizer::{decode, encode};
+    use crate::rotation::HadamardRotation;
 
     #[test]
     fn corrected_ip_is_unbiased() {

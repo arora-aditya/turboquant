@@ -38,7 +38,7 @@ impl HadamardRotation {
         while stride < dim {
             let mut i = 0;
             while i < dim {
-                for j in i..i+stride {
+                for j in i..i + stride {
                     let u = v[j];
                     let w = v[j + stride];
                     v[j] = u + w;
@@ -59,9 +59,12 @@ impl HadamardRotation {
     pub fn sign(&self, i: usize) -> f32 {
         let word = i / 64;
         let bit = i % 64;
-        if (self.sign_mask[word] >> bit) & 1 == 1 { 1.0 } else { -1.0 }
+        if (self.sign_mask[word] >> bit) & 1 == 1 {
+            1.0
+        } else {
+            -1.0
+        }
     }
-
 
     fn sign_flip(&self, v: &mut [f32]) {
         for i in 0..v.len() {
@@ -70,7 +73,6 @@ impl HadamardRotation {
     }
 }
 
-
 /// Generate a deterministic sign mask using splitmix64.
 fn generate_sign_mask(dim: usize, seed: u64) -> Vec<u64> {
     let words = (dim + 63) / 64;
@@ -78,7 +80,7 @@ fn generate_sign_mask(dim: usize, seed: u64) -> Vec<u64> {
     (0..words).map(|_| splitmix64(&mut state)).collect()
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
+pub fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
