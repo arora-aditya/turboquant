@@ -1,148 +1,160 @@
 """
-TurboQuant Benchmark
-====================
-Measures three things vs f16 baseline:
-  1. KV cache memory at different context lengths
-  2. Decode speed (tokens/sec)
-  3. Output quality (greedy decode comparison at temperature=0)
+KV Cache Compression Benchmark
+================================
+Compares TurboQuant (WHT rotation) vs RotorQuant (Clifford rotation) vs f16 baseline.
+
+Metrics:
+  - Memory (MB) at different context lengths
+  - Encode/decode speed (µs per vector)
+  - Output quality (token match vs f16 at temperature=0)
 
 Usage:
     python benchmark/run.py
 """
 
+import sys
 import time
-import turboquant
+import numpy as np
+import mlx.core as mx
 from mlx_lm import load, generate
+
+sys.path.insert(0, ".")
+from turboquant import TurboQuantKVCache
+from rotorquant import RotorQuantKVCache
 
 MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"
 HEAD_DIM = 128
 BITS = 3
-
-# ── helpers ──────────────────────────────────────────────────────────────────
-
-def install_turboquant_cache(model):
-    """Swap every layer's KV cache with TurboQuantKVCache."""
-    swapped = 0
-    for i, layer in enumerate(model.layers):
-        if hasattr(layer, 'self_attn'):
-            layer.self_attn.kv_cache = turboquant.TurboQuantKVCache(
-                head_dim=HEAD_DIM,
-                bits=BITS,
-                seed=42 + i,
-            )
-            swapped += 1
-    return swapped
+PROMPT = "The history of artificial intelligence began in"
 
 
-def reset_cache(model):
-    """Remove our cache so mlx-lm uses its default f16 cache on next run."""
-    for layer in model.layers:
-        if hasattr(layer, 'self_attn'):
-            if hasattr(layer.self_attn, 'kv_cache'):
-                del layer.self_attn.kv_cache
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def f16_memory_mb(ctx_tokens: int, head_dim: int) -> float:
+    return (ctx_tokens * 2 * head_dim * 2) / (1024 * 1024)
 
 
 # ── benchmark 1: memory ───────────────────────────────────────────────────────
 
 def benchmark_memory():
-    print("\n── Memory Benchmark ─────────────────────────────────────────────")
-    print(f"{'context':>10}  {'turboquant_mb':>15}  {'f16_mb':>10}  {'ratio':>8}")
+    print("\n── Memory (MB) ──────────────────────────────────────────────────")
+    print(f"{'ctx':>8}  {'f16':>8}  {'turboquant':>12}  {'tq ratio':>10}  {'rotorquant':>12}  {'rq ratio':>10}")
 
-    for ctx_tokens in [512, 4096, 16384]:
-        # TurboQuant memory: fill a cache with ctx_tokens KV pairs
-        cache = turboquant.TurboQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
-        dummy_vec = [0.01] * HEAD_DIM
-        for _ in range(ctx_tokens):
-            cache.append(dummy_vec, dummy_vec)
-
-        tq_bytes = cache.memory_bytes_py()
-        tq_mb = tq_bytes / (1024 * 1024)
-
-        # f16 memory: each KV pair = 2 vectors × 128 dims × 2 bytes (f16) = 512 bytes
-        f16_bytes = ctx_tokens * 2 * HEAD_DIM * 2
-        f16_mb = f16_bytes / (1024 * 1024)
-
-        ratio = f16_bytes / tq_bytes
-
-        print(f"{ctx_tokens:>10,}  {tq_mb:>15.2f}  {f16_mb:>10.2f}  {ratio:>8.2f}x")
-
-
-# ── benchmark 2: speed at increasing context lengths ─────────────────────────
-
-# A ~4K token prompt built by repeating a passage
-_BASE = (
-    "The transformer architecture revolutionized natural language processing. "
-    "Attention mechanisms allow models to weigh the importance of different tokens. "
-    "Self-attention computes queries, keys, and values from the same input sequence. "
-    "Positional encodings help the model understand token order. "
-)
-
-def make_prompt(target_tokens, tokenizer):
-    """Repeat _BASE until we hit roughly target_tokens tokens."""
-    text = _BASE
-    while len(tokenizer.encode(text)) < target_tokens:
-        text += _BASE
-    # trim to exactly target_tokens
-    ids = tokenizer.encode(text)[:target_tokens]
-    return tokenizer.decode(ids)
-
-
-def run_speed(model, tokenizer, prompt, label, use_turboquant):
-    if use_turboquant:
-        install_turboquant_cache(model)
-    else:
-        reset_cache(model)
-
-    max_tokens = 50
-    t0 = time.time()
-    out = generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, verbose=False)
-    elapsed = time.time() - t0
-    tps = max_tokens / elapsed
-    return tps, out
-
-
-def benchmark_speed(model, tokenizer):
-    print("\n── Speed + Memory at Context Length ─────────────────────────────")
-    print(f"{'config':<20}  {'ctx':>6}  {'tok/s':>8}  {'kv_mb':>8}")
-
-    for ctx in [512, 4096, 16384]:
-        prompt = make_prompt(ctx, tokenizer)
-
-        # f16 baseline
-        f16_tps, out_f16 = run_speed(model, tokenizer, prompt, "f16", use_turboquant=False)
-
-        # TurboQuant
-        tq_tps, out_tq = run_speed(model, tokenizer, prompt, "tq", use_turboquant=True)
-
-        # Memory at this context
-        cache = turboquant.TurboQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
+    for ctx in [512, 4096, 16384, 32768]:
         dummy = [0.01] * HEAD_DIM
+
+        tq = TurboQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
+        rq = RotorQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
         for _ in range(ctx):
-            cache.append(dummy, dummy)
-        tq_mb = cache.memory_bytes_py() / (1024 * 1024)
-        f16_mb = (ctx * 2 * HEAD_DIM * 2) / (1024 * 1024)
+            k = mx.array([dummy])
+            v = mx.array([dummy])
+            k4 = k.reshape(1, 1, 1, HEAD_DIM)
+            v4 = v.reshape(1, 1, 1, HEAD_DIM)
+            tq.update(k4, v4)
+            rq.update(k4, v4)
 
-        print(f"{'f16 baseline':<20}  {ctx:>6,}  {f16_tps:>8.1f}  {f16_mb:>8.2f}")
-        print(f"{'turboquant-3b':<20}  {ctx:>6,}  {tq_tps:>8.1f}  {tq_mb:>8.2f}")
-        print()
+        f16_mb  = f16_memory_mb(ctx, HEAD_DIM)
+        tq_mb   = tq.memory_mb()
+        rq_mb   = rq.memory_mb()
 
+        print(f"{ctx:>8,}  {f16_mb:>8.2f}  {tq_mb:>12.2f}  {f16_mb/tq_mb:>9.2f}x  {rq_mb:>12.2f}  {f16_mb/rq_mb:>9.2f}x")
+
+
+# ── benchmark 2: encode/decode speed ─────────────────────────────────────────
+
+def benchmark_speed_micros():
+    print("\n── Encode/Decode Speed (µs per vector) ─────────────────────────")
+    n_iters = 1000
+    v = mx.random.normal(shape=(HEAD_DIM,))
+    v = v / mx.sqrt(mx.sum(v * v))
+    v4 = v.reshape(1, 1, 1, HEAD_DIM)
+
+    tq = TurboQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
+    rq = RotorQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
+
+    # Warmup
+    for _ in range(10):
+        tq.update(v4, v4)
+        rq.update(v4, v4)
+
+    # TurboQuant
+    tq2 = TurboQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
+    t0 = time.perf_counter()
+    for _ in range(n_iters):
+        tq2._compress(v)
+    mx.eval(tq2._compress(v))
+    tq_us = (time.perf_counter() - t0) * 1e6 / n_iters
+
+    # RotorQuant
+    rq2 = RotorQuantKVCache(head_dim=HEAD_DIM, bits=BITS, seed=42)
+    t0 = time.perf_counter()
+    for _ in range(n_iters):
+        rq2._compress(v)
+    mx.eval(rq2._compress(v))
+    rq_us = (time.perf_counter() - t0) * 1e6 / n_iters
+
+    print(f"  TurboQuant  encode: {tq_us:.2f} µs/vec")
+    print(f"  RotorQuant  encode: {rq_us:.2f} µs/vec")
+    print(f"  Speedup: {tq_us/rq_us:.2f}x")
+
+
+# ── benchmark 3: end-to-end generation ───────────────────────────────────────
+
+def install_cache(model, cache_cls):
+    for i, layer in enumerate(model.layers):
+        if hasattr(layer, 'self_attn'):
+            layer.self_attn.kv_cache = cache_cls(
+                head_dim=HEAD_DIM, bits=BITS, seed=42 + i
+            )
+
+
+def reset_cache(model):
+    for layer in model.layers:
+        if hasattr(layer, 'self_attn') and hasattr(layer.self_attn, 'kv_cache'):
+            del layer.self_attn.kv_cache
+
+
+def run_generation(model, tokenizer, label):
+    t0 = time.time()
+    out = generate(model, tokenizer, prompt=PROMPT, max_tokens=50, verbose=False)
+    elapsed = time.time() - t0
+    tps = 50 / elapsed
+    return out, tps
+
+
+def benchmark_generation(model, tokenizer):
+    print("\n── Generation Quality + Speed ───────────────────────────────────")
+
+    # f16 baseline
     reset_cache(model)
-    return out_f16, out_tq
+    out_f16, f16_tps = run_generation(model, tokenizer, "f16")
 
+    # TurboQuant
+    install_cache(model, TurboQuantKVCache)
+    out_tq, tq_tps = run_generation(model, tokenizer, "TurboQuant")
+    reset_cache(model)
 
-# ── benchmark 3: output quality ───────────────────────────────────────────────
+    # RotorQuant
+    install_cache(model, RotorQuantKVCache)
+    out_rq, rq_tps = run_generation(model, tokenizer, "RotorQuant")
+    reset_cache(model)
 
-def benchmark_quality(model, tokenizer, out_f16, out_tq):
-    print("\n── Output Quality ───────────────────────────────────────────────")
-    print(f"  f16 output:  {out_f16[:120]!r}")
-    print(f"  tq  output:  {out_tq[:120]!r}")
+    # Token match
+    f16_tok = out_f16.split()
+    tq_tok  = out_tq.split()
+    rq_tok  = out_rq.split()
+    n = min(len(f16_tok), len(tq_tok), len(rq_tok))
+    tq_match = sum(a == b for a, b in zip(f16_tok, tq_tok[:n]))
+    rq_match = sum(a == b for a, b in zip(f16_tok, rq_tok[:n]))
 
-    # Token-level match
-    f16_tokens = out_f16.split()
-    tq_tokens  = out_tq.split()
-    n = min(len(f16_tokens), len(tq_tokens))
-    matches = sum(a == b for a, b in zip(f16_tokens, tq_tokens))
-    print(f"  Token match: {matches}/{n} ({100*matches/n:.1f}%)")
+    print(f"  {'config':<16}  {'tok/s':>8}  {'token match':>12}")
+    print(f"  {'f16 baseline':<16}  {f16_tps:>8.1f}  {'(baseline)':>12}")
+    print(f"  {'TurboQuant-3b':<16}  {tq_tps:>8.1f}  {tq_match}/{n} ({100*tq_match/n:.0f}%)")
+    print(f"  {'RotorQuant-3b':<16}  {rq_tps:>8.1f}  {rq_match}/{n} ({100*rq_match/n:.0f}%)")
+
+    print(f"\n  f16: {out_f16[:100]!r}")
+    print(f"  tq:  {out_tq[:100]!r}")
+    print(f"  rq:  {out_rq[:100]!r}")
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -152,7 +164,7 @@ if __name__ == "__main__":
     model, tokenizer = load(MODEL)
 
     benchmark_memory()
-    out_f16, out_tq = benchmark_speed(model, tokenizer)
-    benchmark_quality(model, tokenizer, out_f16, out_tq)
+    benchmark_speed_micros()
+    benchmark_generation(model, tokenizer)
 
     print("\nDone.")
