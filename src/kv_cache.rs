@@ -4,6 +4,7 @@ use crate::quantizer::{
     decode, encode, encode_with_residual, inner_product_compressed, QuantizedVector,
 };
 use crate::rotation::HadamardRotation;
+use pyo3::prelude::*;
 
 /// A KV cache that stores compressed keys and values.
 ///
@@ -11,6 +12,7 @@ use crate::rotation::HadamardRotation;
 ///       (they participate in Q·K inner products → bias matters)
 /// Values: compressed with MSE quantization only
 ///         (they're weighted-summed after attention weights are computed → bias doesn't matter)
+#[pyclass]
 pub struct TurboQuantKVCache {
     keys: Vec<QuantizedVector>,
     key_corrections: Vec<QJLCorrection>, // 1-bit residual for each key
@@ -106,6 +108,35 @@ impl TurboQuantKVCache {
 
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+}
+
+/// Python-facing API. PyO3 converts Vec<f32> ↔ Python list[float] automatically.
+#[pymethods]
+impl TurboQuantKVCache {
+    #[new]
+    pub fn py_new(head_dim: usize, bits: u8, seed: u64) -> Self {
+        Self::new(head_dim, bits, seed)
+    }
+
+    pub fn append(&mut self, k: Vec<f32>, v: Vec<f32>) {
+        self.append_kv(&k, &v);
+    }
+
+    pub fn attention_scores_py(&self, q: Vec<f32>) -> Vec<f32> {
+        self.attention_scores(&q)
+    }
+
+    pub fn get_values(&self, positions: Vec<usize>) -> Vec<Vec<f32>> {
+        self.get_values_decoded(&positions)
+    }
+
+    pub fn memory_bytes_py(&self) -> usize {
+        self.memory_bytes()
+    }
+
+    pub fn __len__(&self) -> usize {
+        self.len()
     }
 }
 
