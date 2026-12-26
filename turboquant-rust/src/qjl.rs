@@ -69,7 +69,6 @@ pub fn corrected_inner_product(q_rotated: &[f32], k_mse_ip: f32, k_qjl: &QJLCorr
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::lloyd_max::LloydMaxCodebook;
     use crate::quantizer::{decode, encode};
     use crate::rotation::HadamardRotation;

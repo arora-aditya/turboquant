@@ -7,8 +7,12 @@ edition = "2021"
 name = "turboquant"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
 [dependencies]
-pyo3 = { version = "0.21", features = ["extension-module"] }
+pyo3 = "0.21"
 half = "2.3"
 
 [dev-dependencies]

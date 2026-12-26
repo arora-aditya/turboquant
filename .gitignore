@@ -2,11 +2,16 @@
 /target
 turboquant-rust/target
 
-# Python virtualenv
+# Python virtualenv & packaging
 bin/
 lib/
 include/
 pyvenv.cfg
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
 
 # Python cache
 __pycache__/
@@ -20,7 +25,12 @@ __pycache__/
 *.safetensors
 *.gguf
 
-# Editor
+# Secrets & local tooling
+.env
+.env.*
+.claude/
+
+# Editor / OS
 .DS_Store
 .vscode/
 .idea/

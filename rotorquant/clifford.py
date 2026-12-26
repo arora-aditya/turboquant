@@ -3,13 +3,16 @@ Clifford algebra Cl(3,0) rotor operations — pure MLX.
 
 Key idea: instead of a full d×d rotation matrix (O(d²) params, O(d²) FMAs),
 use rotors from Cl(3,0). Each rotor acts on a group of 3 dimensions via the
-sandwich product R x R̃, using only ~100 multiply-adds regardless of d.
+sandwich product R x R̃, using constant work per 3D block.
 
 A rotor R = exp(B/2) where B is a bivector (e12, e13, e23 components).
 R has the form [r0, 0, 0, 0, r12, r13, r23, 0] in the 8-component multivector basis.
-The sandwich product RxR̃ maps grade-1 vectors to grade-1 vectors (pure rotation).
+The sandwich product R x R̃ maps grade-1 vectors to grade-1 vectors (pure SO(3) rotation).
 
-For d=128: group into 128//3 = 42 groups (with 2 dims zero-padded to make 45 groups × 3 = 135).
+For dimensions not divisible by 3 (e.g., d=128):
+  Group the first (dim // 3) * 3 coordinates into 3D triples (42 groups = 126 dims
+  for d=128) and leave the trailing (dim % 3) coordinates unrotated (identity
+  pass-through). This preserves orthogonality and exact invertibility for every dim.
 """
 
 import mlx.core as mx
@@ -30,6 +33,9 @@ def make_rotors(num_groups: int, seed: int) -> mx.array:
     Each rotor has 4 parameters [r0, r12, r13, r23] with r0² + r12² + r13² + r23² = 1.
     Returns: [num_groups, 4] float32.
     """
+    if num_groups == 0:
+        return mx.zeros((0, 4), dtype=mx.float32)
+
     state = seed
     params = []
     for _ in range(num_groups):
@@ -58,26 +64,16 @@ def rotor_sandwich(x_grouped: mx.array, rotors: mx.array) -> mx.array:
     x_grouped: [..., num_groups, 3]  — input vectors, grouped
     rotors:    [num_groups, 4]       — [r0, r12, r13, r23] per group
 
-    Returns: [..., num_groups, 3]   — rotated vectors
+    Returns: [..., num_groups, 3]    — rotated vectors
 
-    The sandwich product for a grade-1 vector x = [x1, x2, x3]:
-    R = r0 + r12*e12 + r13*e13 + r23*e23
-    R̃ = r0 - r12*e12 - r13*e13 - r23*e23   (reverse)
-    y = R x R̃  (stays grade-1)
-
-    Expanded (grade-1 output only):
-    y1 = (r0²+r12²-r13²-r23²)x1 + 2(r12*r13-r0*r23)x2  + 2(r12*r23+r0*r13)x3...
-
-    Actually cleaner to use the rotation matrix form of the rotor.
-    A unit rotor [r0, r12, r13, r23] corresponds to a 3×3 rotation matrix.
+    A unit rotor [r0, r12, r13, r23] corresponds to an orthogonal 3×3 matrix in SO(3).
     """
     r0  = rotors[..., 0:1]   # [num_groups, 1]
     r12 = rotors[..., 1:2]
     r13 = rotors[..., 2:3]
     r23 = rotors[..., 3:4]
 
-    # 3×3 rotation matrix from rotor components (same as quaternion → rotation matrix)
-    # [row, col]:
+    # 3×3 rotation matrix from unit rotor components:
     # R = [[r0²+r12²-r13²-r23²,  2(r12*r13-r0*r23),   2(r12*r23+r0*r13)],
     #      [2(r12*r13+r0*r23),   r0²-r12²+r13²-r23²,  2(r13*r23-r0*r12)],
     #      [2(r12*r23-r0*r13),   2(r13*r23+r0*r12),   r0²-r12²-r13²+r23²]]
@@ -90,7 +86,7 @@ def rotor_sandwich(x_grouped: mx.array, rotors: mx.array) -> mx.array:
     R12 = 2*(r13*r23 - r0*r12)
     R20 = 2*(r12*r23 - r0*r13)
     R21 = 2*(r13*r23 + r0*r12)
-    R22 = r0*r0 - r12*r12 - r13*r23 + r23*r23
+    R22 = r0*r0 - r12*r12 - r13*r13 + r23*r23
 
     x1 = x_grouped[..., 0:1]  # [..., num_groups, 1]
     x2 = x_grouped[..., 1:2]
@@ -105,46 +101,40 @@ def rotor_sandwich(x_grouped: mx.array, rotors: mx.array) -> mx.array:
 
 class CliffordRotation:
     """
-    RotorQuant rotation: group d dimensions into groups of 3, apply per-group rotors.
+    RotorQuant rotation: partition the first (dim // 3) * 3 dimensions into
+    triples and apply independent Cl(3,0) rotors to each triple. Any trailing
+    (dim % 3) coordinates are left unrotated (identity pass-through) so the
+    overall transform is strictly orthogonal and invertible for all dim.
     """
 
     def __init__(self, dim: int, seed: int):
+        assert dim >= 1, "dim must be >= 1"
         self.dim = dim
-        # Pad dim to next multiple of 3
-        self.padded_dim = ((dim + 2) // 3) * 3
-        self.num_groups = self.padded_dim // 3
+        self.num_groups = dim // 3
+        self.rotated_dim = self.num_groups * 3
+        self.remainder = dim - self.rotated_dim
         self.rotors = make_rotors(self.num_groups, seed)  # [num_groups, 4]
+        self.inv_rotors = self.rotors * mx.array([1.0, -1.0, -1.0, -1.0], dtype=mx.float32)
+
+    def _apply_rotors(self, v: mx.array, rotors: mx.array) -> mx.array:
+        if self.num_groups == 0:
+            return v
+
+        head = v[..., : self.rotated_dim]
+        grouped = head.reshape(v.shape[:-1] + (self.num_groups, 3))
+        rotated = rotor_sandwich(grouped, rotors)
+        out_head = rotated.reshape(v.shape[:-1] + (self.rotated_dim,))
+
+        if self.remainder == 0:
+            return out_head
+
+        tail = v[..., self.rotated_dim :]
+        return mx.concatenate([out_head, tail], axis=-1)
 
     def apply(self, v: mx.array) -> mx.array:
-        """v: [..., dim] → [..., dim]"""
-        # Pad if needed
-        if self.padded_dim != self.dim:
-            pad_width = [(0, 0)] * (v.ndim - 1) + [(0, self.padded_dim - self.dim)]
-            v = mx.pad(v, pad_width)
-
-        shape = v.shape
-        grouped = v.reshape(shape[:-1] + (self.num_groups, 3))
-        rotated = rotor_sandwich(grouped, self.rotors)
-        out = rotated.reshape(shape[:-1] + (self.padded_dim,))
-
-        if self.padded_dim != self.dim:
-            out = out[..., :self.dim]
-        return out
+        """Forward rotation: v [..., dim] → [..., dim]."""
+        return self._apply_rotors(v, self.rotors)
 
     def apply_inverse(self, v: mx.array) -> mx.array:
-        """Inverse = transpose of rotation matrix = use R̃ x R (swap rotor order)."""
-        # For a rotor R, the inverse is R̃ = [r0, -r12, -r13, -r23]
-        inv_rotors = self.rotors * mx.array([1.0, -1.0, -1.0, -1.0])
-
-        if self.padded_dim != self.dim:
-            pad_width = [(0, 0)] * (v.ndim - 1) + [(0, self.padded_dim - self.dim)]
-            v = mx.pad(v, pad_width)
-
-        shape = v.shape
-        grouped = v.reshape(shape[:-1] + (self.num_groups, 3))
-        rotated = rotor_sandwich(grouped, inv_rotors)
-        out = rotated.reshape(shape[:-1] + (self.padded_dim,))
-
-        if self.padded_dim != self.dim:
-            out = out[..., :self.dim]
-        return out
+        """Inverse rotation using reverse rotors R̃ = [r0, -r12, -r13, -r23]."""
+        return self._apply_rotors(v, self.inv_rotors)
